@@ -1,0 +1,9 @@
+// Einstellungen für den Cloudflare Worker (Proxy für Stromnetz live).
+// Cloudflare liest diese Datei beim Import des Repositorys und bei jedem neuen Commit.
+{
+  "name": "stromnetz-proxy",
+  "main": "stromlive-proxy-worker.js",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": true,
+  "preview_urls": false
+}

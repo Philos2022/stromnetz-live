@@ -293,7 +293,7 @@ const midnight=off=>{const d=new Date();d.setHours(0,0,0,0);d.setDate(d.getDate(
 
 const EC='https://api.energy-charts.info';
 const inArtifact=!!window.claude;
-const na=id=>sample?'Nur in der Live-Version im Browser verfügbar.':ST[id].blocked?'Diese Quelle erlaubt keinen Abruf aus fremden Webseiten. Mit eigenem Proxy verfügbar (siehe unten).':ST[id].state==='err'?'Nicht erreichbar: '+esc(ST[id].err):'Lade …';
+const na=id=>sample?'Nur in der Live-Version im Browser verfügbar.':ST[id].blocked?(PROXY?'Gerade nicht erreichbar (Proxy oder Tageslimit). Neuer Versuch in wenigen Minuten.':'Diese Quelle erlaubt keinen Abruf aus fremden Webseiten. Mit eigenem Proxy verfügbar (siehe unten).'):ST[id].state==='err'?'Nicht erreichbar: '+esc(ST[id].err):'Lade …';
 // Bundesländer: Städte [Name, Breite, Länge] (erste = Wetter & GrünstromIndex), Regelzone für SMARD, PLZ, Offshore-Punkt
 const NORDSEE=['Nordsee (Deutsche Bucht)',54.30,7.20];
 const LANDS=[
@@ -328,7 +328,11 @@ const KEYS={
  gas:{l:'Erdgas',c:'#e2762a',g:'fos'},oth:{l:'Sonstige',c:'#a3abb0',g:'oth'}};
 const ORDER=Object.keys(KEYS);
 
-let PROXY='';try{PROXY=localStorage.getItem('stromlive_proxy')||''}catch(e){}
+// Eingebauter Proxy (Cloudflare Worker) für Quellen, die keinen Abruf aus Webseiten erlauben. Adresse endet auf ?url=
+const PROXY_DEFAULT='';
+const VIA_PROXY=/^https:\/\/(api\.energy-charts\.info|www\.netzfrequenz\.info)\//;
+let PROXY=PROXY_DEFAULT;try{PROXY=localStorage.getItem('stromlive_proxy')||PROXY_DEFAULT}catch(e){}
+let freqSeen=true;   // Frequenz sichtbar? Sonst seltener abfragen (schont Quelle und Proxy-Kontingent)
 
 const S={};          // aufbereitete Daten je Quelle
 const ST={};         // Status je Quelle
@@ -340,7 +344,8 @@ async function get(url,{json=true,timeout=15000}={}){
  const once=async u=>{const c=new AbortController();const tm=setTimeout(()=>c.abort(),timeout);
   try{const r=await fetch(u,{signal:c.signal,cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);return json?await r.json():await r.text()}
   finally{clearTimeout(tm)}};
- try{return await once(url)}catch(e){if(PROXY)return await once(PROXY+encodeURIComponent(url));throw e}
+ if(PROXY&&VIA_PROXY.test(url))return await once(PROXY+encodeURIComponent(url));
+ try{return await once(url)}catch(e){if(PROXY&&e.name!=='AbortError')return await once(PROXY+encodeURIComponent(url));throw e}
 }
 
 function classify(name){const n=name.toLowerCase();
@@ -494,14 +499,15 @@ function loadSample(){
 async function runSource(s){
  const st=ST[s.id];if(st.busy)return;st.busy=true;st.last=Date.now();
  try{const at=await s.run();st.state='ok';st.err='';st.blocked=false;st.backoff=0;if(at)st.dataAt=at;st.okAt=Date.now()}
- catch(e){st.state='err';st.err=e.name==='AbortError'?'Zeitüberschreitung':(e.message||'Fehler');if(/fetch|NetworkError|Load failed/i.test(st.err)){st.err='Quelle sperrt Abruf aus Webseiten (Proxy nötig)';st.blocked=true;if(!PROXY)st.backoff=600}}
+ catch(e){st.state='err';st.err=e.name==='AbortError'?'Zeitüberschreitung':(e.message||'Fehler');if(/fetch|NetworkError|Load failed/i.test(st.err)){st.blocked=true;if(PROXY){st.err='Proxy nicht erreichbar oder Tageslimit erreicht';st.backoff=300}else{st.err='Quelle sperrt Abruf aus Webseiten (Proxy nötig)';st.backoff=600}}}
  finally{st.busy=false;if(s.id!=='freq')soon()}
 }
 let rq=0;function soon(){if(rq)return;rq=setTimeout(()=>{rq=0;render()},200)}
 let firstRound=true;
 async function tick(force){
  if(inArtifact&&sample&&!force)return;
- const due=SOURCES.filter(s=>force||Date.now()-ST[s.id].last>=Math.max(s.every,ST[s.id].backoff||0)*1000);
+ const every=s=>s.id==='freq'&&!freqSeen?30:s.every;
+ const due=SOURCES.filter(s=>force||Date.now()-ST[s.id].last>=Math.max(every(s),ST[s.id].backoff||0)*1000);
  if(!due.length)return;
  await Promise.allSettled(due.map(runSource));
  if(firstRound){firstRound=false;if(SOURCES.every(s=>ST[s.id].state==='err'))loadSample()}
@@ -567,10 +573,10 @@ function renderNow(){const m=S.mix;
   setT('k-gen',gw(m.gen)+' GW');setT('t-gen',`Messung ${hm(m.at)} · ${ago(m.at)}`);
   setT('k-load',m.load!=null?gw(m.load)+' GW':'—');setT('t-load',m.renShareLoad!=null?`Erneuerbare decken ${nf(m.renShareLoad,0)} % der Last`:'');
   setT('k-ren',m.renShare!=null?nf(m.renShare,0)+' %':'—');setT('t-ren',`${gw(m.ren)} GW aus Wind, Sonne, Biomasse, Wasser`);
-  setT('k-trade',m.trade!=null?(m.trade>0?'+':'')+gw(m.trade)+' GW':'—');setT('t-trade',m.trade==null?'Kommt von Energy-Charts (nur mit Proxy)':m.trade<0?'Deutschland exportiert':'Deutschland importiert');
+  setT('k-trade',m.trade!=null?(m.trade>0?'+':'')+gw(m.trade)+' GW':'—');setT('t-trade',m.trade==null?(PROXY?'Kommt von Energy-Charts (gerade nicht erreichbar)':'Kommt von Energy-Charts (nur mit Proxy)'):m.trade<0?'Deutschland exportiert':'Deutschland importiert');
  }
  const p=S.price;if(p&&p.now!=null){setT('k-price',nf(p.now/10,1)+' ct');setT('t-price',`${nf(p.now,1)} €/MWh · gilt ab ${hm(p.at)}${p.src?' · '+p.src:''}`)}
- const f=S.freq;if(!f&&!sample&&ST.freq.state==='err'){setT('k-freq','—');setT('t-freq','Nur mit eigenem Proxy (Quelle sperrt Webseiten)')}if(f){setT('k-freq',nf(f.v,3)+' Hz');setT('t-freq',`${new Date(f.t).toLocaleTimeString('de-DE')} · ${sample?'Beispielwert':esc(f.src||'')}`)}
+ const f=S.freq;if(!f&&!sample&&ST.freq.state==='err'){setT('k-freq','—');setT('t-freq',PROXY?'Gerade nicht erreichbar, neuer Versuch läuft':'Nur mit eigenem Proxy (Quelle sperrt Webseiten)')}if(f){setT('k-freq',nf(f.v,3)+' Hz');setT('t-freq',`${new Date(f.t).toLocaleTimeString('de-DE')} · ${sample?'Beispielwert':esc(f.src||'')}`)}
  const a=S.signal,el=$('ampel');if(!a&&m&&m.renShare!=null){el.innerHTML=`<span class="dot ${m.renShare>=60?'ok':m.renShare>=40?'wait':'err'}"></span><span>Ökostrom ${nf(m.renShare,0)} %</span>`}if(a){const L={'-1':['err','Rot · Netzengpass'],0:['err','Rot · wenig Ökostrom'],1:['wait','Gelb · mittel'],2:['ok','Grün · viel Ökostrom']}[a.signal]||['','—'];
   el.innerHTML=`<span class="dot ${L[0]}"></span><span>Stromampel ${esc(L[1])}${a.share!=null?' · '+nf(a.share,0)+' %':''}</span>`}
 }
@@ -598,7 +604,7 @@ function renderPrice(){const p=S.price,box=$('price-facts');if(!p||!p.t){box.inn
   p.cheap?[`${hm(p.cheap.from)}–${hm(p.cheap.to)}`,`Günstigste 3 Stunden ab jetzt, Ø ${nf(p.cheap.avg/10,1)} ct${p.cheap.from>=midnight(1)?' (morgen)':''}`]:null,
   aw?[`${nf(aw.eur/10,1)} ct`,'Gegenprobe aWATTar (Stundenwert)']:null].filter(Boolean).map(([b,s])=>`<div><b>${esc(b)}</b><span>${esc(s)}</span></div>`).join('');
  drawPrice()}
-function renderFreq(){const f=S.freq;if(!f){if(ST.freq.state==='err'&&ST.freqh.state==='err'&&!sample){$('f-val').textContent='—';$('f-dev').textContent='Beide Frequenz-Quellen erlauben keinen Abruf aus fremden Webseiten.';$('f-fcr').textContent='Mit eigenem Proxy läuft hier der Sekunden-Ticker (siehe „Eigener Proxy“ unten).'}return}const dev=(f.v-50)*1000;
+function renderFreq(){const f=S.freq;if(!f){if(ST.freq.state==='err'&&ST.freqh.state==='err'&&!sample){$('f-val').textContent='—';$('f-dev').textContent=PROXY?'Frequenz-Quellen gerade nicht erreichbar.':'Beide Frequenz-Quellen erlauben keinen Abruf aus fremden Webseiten.';$('f-fcr').textContent=PROXY?'Neuer Versuch in wenigen Minuten.':'Mit eigenem Proxy läuft hier der Sekunden-Ticker (siehe „Eigener Proxy“ unten).'}return}const dev=(f.v-50)*1000;
  $('f-val').textContent=nf(f.v,3)+' Hz';$('f-dev').textContent=`Abweichung ${dev>0?'+':''}${nf(dev,0)} mHz · ${new Date(f.t).toLocaleTimeString('de-DE')}`;
  $('f-ptr').style.left=(Math.min(1,Math.max(0,(f.v-49.8)/0.4))*100)+'%';
  const a=Math.abs(dev),mw=a<=10?0:Math.min(a,200)/200*3000;
@@ -702,6 +708,9 @@ $('copy').onclick=async()=>{const txt=JSON.stringify(snapshot(),null,2);try{awai
 $('dl').onclick=()=>{try{const b=new Blob([JSON.stringify(snapshot(),null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=`stromnetz-live-${dayStr(0)}.json`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}catch(e){setT('copy-msg','Download nicht möglich.')}};
 $('proxy').value=PROXY;
 if(inArtifact){$('proxy-card').style.display='none';$('dl').style.display='none'}
+if(PROXY_DEFAULT&&!/[?&#]proxy\b/.test(location.search+location.hash))$('proxy-card').style.display='none';
+if('IntersectionObserver' in window){const vis=new Set();const io=new IntersectionObserver(es=>{es.forEach(e=>e.isIntersecting?vis.add(e.target):vis.delete(e.target));freqSeen=vis.size>0},{rootMargin:'100px'});
+ [$('k-freq').closest('.card'),$('frequenz')].forEach(el=>el&&io.observe(el))}
 $('proxy-save').onclick=()=>{const v=$('proxy').value.trim();if(v&&!/^https:\/\//.test(v)){setT('copy-msg','');$('proxy').setCustomValidity('Bitte eine https-Adresse');$('proxy').reportValidity();return}$('proxy').setCustomValidity('');PROXY=v;try{localStorage.setItem('stromlive_proxy',v)}catch(e){}SOURCES.forEach(s=>ST[s.id].last=0);tick(true)};
 $('more').innerHTML=MORE.map(([n,d,l])=>`<li><a href="${l}"><b>${esc(n)}</b></a><br><span class="mute">${esc(d)}</span></li>`).join('');
 
