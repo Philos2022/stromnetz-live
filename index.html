@@ -407,7 +407,8 @@ async function smardDE(){
  let t=[];for(let x=Math.min(m0,last);x<=last;x+=900e3)t.push(x);if(last<m0)t=[last];
  const idx=t.length-1;const val=(k,x)=>{let s=null;for(const f of SMARD_DE[k]){const v=map[f].get(x);if(v!=null)s=(s||0)+v*4}return s};
  const series={};for(const k of ORDER)series[k]=t.map(x=>Math.max(0,val(k,x)||0));
- const loadS=t.map(x=>{const v=map[410].get(x);return v==null?null:v*4});
+ const lk=[...map[410].keys()].sort((a,b)=>a-b);const loadAt=x=>{let v=null;for(const k of lk){if(k>x)break;if(x-k<=3600e3)v=map[410].get(k)}return v};
+ const loadS=t.map(x=>{const v=loadAt(x);return v==null?null:v*4});
  const now={};for(const k of ORDER)now[k]=series[k][idx];
  const gen=ORDER.reduce((a,k)=>a+now[k],0),ren=ORDER.filter(k=>KEYS[k].g==='ren').reduce((a,k)=>a+now[k],0);
  const peak={};for(const k of ORDER){let mx=0,mi=-1;series[k].forEach((v,i)=>{if(t[i]>=m0&&v>mx){mx=v;mi=i}});peak[k]={mw:mx,at:mi>=0?t[mi]:null}}
@@ -425,11 +426,11 @@ const SOURCES=[
   run:async()=>{const s=Math.floor(Date.now()/1000);S.freqh=parseFreqHist(await get(`${EC}/frequency?region=DE-Freiburg&start=${s-3600}&end=${s}`));
    if(!S.freq||S.freq.src!=='netzfrequenz.info'||ST.freq.state==='err')S.freq={...S.freqh.last,src:'Energy-Charts (verzögert)'};return S.freqh.last.t}},
  {id:'mix',name:'Strommix Deutschland',org:'Fraunhofer ISE · Energy-Charts',link:'https://www.energy-charts.info',every:60,core:1,
-  run:async function(){try{S.mix={...parsePower(await get(`${EC}/public_power?country=de`)),src:'Fraunhofer ISE · Energy-Charts'};this.org='Fraunhofer ISE · Energy-Charts';this.every=60}
-   catch(e){S.mix=await smardDE();this.org='Bundesnetzagentur · SMARD (Energy-Charts gesperrt)';this.every=300}return S.mix.at}},
+  run:async function(){try{S.mix={...parsePower(await get(`${EC}/public_power?country=de`)),src:'Fraunhofer ISE · Energy-Charts'};this.org='Fraunhofer ISE · Energy-Charts';this.link='https://www.energy-charts.info';this.every=60}
+   catch(e){S.mix=await smardDE();this.org='Bundesnetzagentur · SMARD (Energy-Charts gesperrt)';this.link='https://www.smard.de';this.every=300}return S.mix.at}},
  {id:'price',name:'Börsenstrompreis',org:'Fraunhofer ISE · Energy-Charts (EPEX Spot)',link:'https://www.energy-charts.info',every:600,core:1,
-  run:async function(){try{S.price={...parsePrice(await get(`${EC}/price?bzn=DE-LU&start=${dayStr(0)}&end=${dayStr(1)}`)),src:'Energy-Charts'};this.org='Fraunhofer ISE · Energy-Charts (EPEX Spot)'}
-   catch(e){S.price={...priceFromAwattar(await get(`https://api.awattar.de/v1/marketdata?start=${midnight(0)}&end=${midnight(2)}`)),src:'aWATTar'};this.org='aWATTar (EPEX Spot, Stundenwerte)'}return S.price.at}},
+  run:async function(){try{S.price={...parsePrice(await get(`${EC}/price?bzn=DE-LU&start=${dayStr(0)}&end=${dayStr(1)}`)),src:'Energy-Charts'};this.org='Fraunhofer ISE · Energy-Charts (EPEX Spot)';this.link='https://www.energy-charts.info'}
+   catch(e){S.price={...priceFromAwattar(await get(`https://api.awattar.de/v1/marketdata?start=${midnight(0)}&end=${midnight(2)}`)),src:'aWATTar'};this.org='aWATTar (EPEX Spot, Stundenwerte)';this.link='https://www.awattar.de/services/api'}return S.price.at}},
  {id:'signal',name:'Stromampel',org:'Fraunhofer ISE · Energy-Charts',link:'https://www.energy-charts.info',every:300,
   run:async()=>{S.signal=parseSignal(await get(`${EC}/signal?country=de`));return S.signal.at}},
  {id:'flows',name:'Grenzüberschreitende Flüsse',org:'Fraunhofer ISE · Energy-Charts',link:'https://www.energy-charts.info',every:300,
@@ -494,8 +495,9 @@ async function runSource(s){
  const st=ST[s.id];if(st.busy)return;st.busy=true;st.last=Date.now();
  try{const at=await s.run();st.state='ok';st.err='';st.blocked=false;st.backoff=0;if(at)st.dataAt=at;st.okAt=Date.now()}
  catch(e){st.state='err';st.err=e.name==='AbortError'?'Zeitüberschreitung':(e.message||'Fehler');if(/fetch|NetworkError|Load failed/i.test(st.err)){st.err='Quelle sperrt Abruf aus Webseiten (Proxy nötig)';st.blocked=true;if(!PROXY)st.backoff=600}}
- finally{st.busy=false}
+ finally{st.busy=false;if(s.id!=='freq')soon()}
 }
+let rq=0;function soon(){if(rq)return;rq=setTimeout(()=>{rq=0;render()},200)}
 let firstRound=true;
 async function tick(force){
  if(inArtifact&&sample&&!force)return;
