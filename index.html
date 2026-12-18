@@ -293,7 +293,7 @@ const midnight=off=>{const d=new Date();d.setHours(0,0,0,0);d.setDate(d.getDate(
 
 const EC='https://api.energy-charts.info';
 const inArtifact=!!window.claude;
-const na=id=>sample?'Nur in der Live-Version im Browser verfügbar.':ST[id].state==='err'?'Nicht erreichbar: '+esc(ST[id].err):'Lade …';
+const na=id=>sample?'Nur in der Live-Version im Browser verfügbar.':ST[id].blocked?'Diese Quelle erlaubt keinen Abruf aus fremden Webseiten. Mit eigenem Proxy verfügbar (siehe unten).':ST[id].state==='err'?'Nicht erreichbar: '+esc(ST[id].err):'Lade …';
 // Bundesländer: Städte [Name, Breite, Länge] (erste = Wetter & GrünstromIndex), Regelzone für SMARD, PLZ, Offshore-Punkt
 const NORDSEE=['Nordsee (Deutsche Bucht)',54.30,7.20];
 const LANDS=[
@@ -323,7 +323,7 @@ const stale=id=>id!==LAND;
 
 const KEYS={
  won:{l:'Wind an Land',c:'#2b8ad8',g:'ren'},woff:{l:'Wind auf See',c:'#1557a6',g:'ren'},solar:{l:'Solar',c:'#f0b400',g:'ren'},
- bio:{l:'Biomasse & Biogas',c:'#4c9a36',g:'ren'},hydro:{l:'Wasserkraft',c:'#35b5c8',g:'ren'},geo:{l:'Geothermie',c:'#c0703a',g:'ren'},
+ bio:{l:'Biomasse & Biogas',c:'#4c9a36',g:'ren'},hydro:{l:'Wasserkraft',c:'#35b5c8',g:'ren'},geo:{l:'Sonstige Erneuerbare',c:'#c0703a',g:'ren'},
  pump:{l:'Speicher',c:'#7a6fe0',g:'sto'},lig:{l:'Braunkohle',c:'#7b5534',g:'fos'},coal:{l:'Steinkohle',c:'#5b6166',g:'fos'},
  gas:{l:'Erdgas',c:'#e2762a',g:'fos'},oth:{l:'Sonstige',c:'#a3abb0',g:'oth'}};
 const ORDER=Object.keys(KEYS);
@@ -394,6 +394,28 @@ function parseInstalled(j){const out={};const time=j.time||[];
 function parseFreqHist(j){const t=(j.unix_seconds||[]).map(s=>s*1000),d=j.data||[];const pts=[];t.forEach((x,k)=>{if(d[k]!=null)pts.push({t:x,v:d[k]})});
  if(!pts.length)throw new Error('Keine Frequenzdaten');const step=Math.max(1,Math.floor(pts.length/600));return{pts:pts.filter((_,k)=>k%step===0),last:pts[pts.length-1]}}
 
+/* ---------- SMARD (Bundesnetzagentur) als Quelle für den deutschen Strommix ---------- */
+const SMARD_DE={won:[4067],woff:[1225],solar:[4068],bio:[4066],hydro:[1226],geo:[1228],pump:[4070],lig:[1223],coal:[4069],gas:[4071],oth:[1227,1224]};
+async function smardWeek(f,region,ts){const d=await get(`https://www.smard.de/app/chart_data/${f}/${region}/${f}_${region}_quarterhour_${ts}.json`);return d.series||[]}
+async function smardDE(){
+ const ix=await get('https://www.smard.de/app/chart_data/410/DE/index_quarterhour.json');const ts=(ix.timestamps||[]).slice(-2);if(!ts.length)throw new Error('SMARD: kein Index');
+ const ids=[...new Set([...Object.values(SMARD_DE).flat(),410])];const m0=midnight(0);const map={};
+ await Promise.all(ids.map(async f=>{const m=new Map();for(const t of ts.slice().reverse()){try{for(const [x,v] of await smardWeek(f,'DE',t))if(x>=m0-864e5&&v!=null)m.set(x,v)}catch(e){}if([...m.keys()].some(x=>x>=m0))break}map[f]=m}));
+ const genIds=Object.values(SMARD_DE).flat();const all=[...new Set(genIds.flatMap(f=>[...map[f].keys()]))].sort((a,b)=>a-b);
+ let last=null;for(let i=all.length-1;i>=0;i--){const c=genIds.filter(f=>map[f].has(all[i])).length;if(c>=genIds.length*.6){last=all[i];break}}
+ if(last==null)throw new Error('SMARD: keine aktuellen Werte');
+ let t=[];for(let x=Math.min(m0,last);x<=last;x+=900e3)t.push(x);if(last<m0)t=[last];
+ const idx=t.length-1;const val=(k,x)=>{let s=null;for(const f of SMARD_DE[k]){const v=map[f].get(x);if(v!=null)s=(s||0)+v*4}return s};
+ const series={};for(const k of ORDER)series[k]=t.map(x=>Math.max(0,val(k,x)||0));
+ const loadS=t.map(x=>{const v=map[410].get(x);return v==null?null:v*4});
+ const now={};for(const k of ORDER)now[k]=series[k][idx];
+ const gen=ORDER.reduce((a,k)=>a+now[k],0),ren=ORDER.filter(k=>KEYS[k].g==='ren').reduce((a,k)=>a+now[k],0);
+ const peak={};for(const k of ORDER){let mx=0,mi=-1;series[k].forEach((v,i)=>{if(t[i]>=m0&&v>mx){mx=v;mi=i}});peak[k]={mw:mx,at:mi>=0?t[mi]:null}}
+ return{at:last,t,idx,now,gen,ren,load:loadS[idx],renShare:gen?ren/gen*100:null,renShareLoad:loadS[idx]?ren/loadS[idx]*100:null,trade:null,series,loadS,peak,src:'Bundesnetzagentur · SMARD'}
+}
+function priceFromAwattar(j){const d=(j.data||[]).filter(x=>x.marketprice!=null);if(!d.length)throw new Error('Keine Preise');
+ return parsePrice({unix_seconds:d.map(x=>Math.round(x.start_timestamp/1000)),price:d.map(x=>x.marketprice),unit:'EUR/MWh'})}
+
 /* ---------- Quellen ---------- */
 const SOURCES=[
  {id:'freq',name:'Netzfrequenz live',org:'netzfrequenz.info',link:'https://www.netzfrequenz.info',every:3,core:1,
@@ -403,9 +425,11 @@ const SOURCES=[
   run:async()=>{const s=Math.floor(Date.now()/1000);S.freqh=parseFreqHist(await get(`${EC}/frequency?region=DE-Freiburg&start=${s-3600}&end=${s}`));
    if(!S.freq||S.freq.src!=='netzfrequenz.info'||ST.freq.state==='err')S.freq={...S.freqh.last,src:'Energy-Charts (verzögert)'};return S.freqh.last.t}},
  {id:'mix',name:'Strommix Deutschland',org:'Fraunhofer ISE · Energy-Charts',link:'https://www.energy-charts.info',every:60,core:1,
-  run:async()=>{S.mix=parsePower(await get(`${EC}/public_power?country=de`));return S.mix.at}},
+  run:async function(){try{S.mix={...parsePower(await get(`${EC}/public_power?country=de`)),src:'Fraunhofer ISE · Energy-Charts'};this.org='Fraunhofer ISE · Energy-Charts';this.every=60}
+   catch(e){S.mix=await smardDE();this.org='Bundesnetzagentur · SMARD (Energy-Charts gesperrt)';this.every=300}return S.mix.at}},
  {id:'price',name:'Börsenstrompreis',org:'Fraunhofer ISE · Energy-Charts (EPEX Spot)',link:'https://www.energy-charts.info',every:600,core:1,
-  run:async()=>{S.price=parsePrice(await get(`${EC}/price?bzn=DE-LU&start=${dayStr(0)}&end=${dayStr(1)}`));return S.price.at}},
+  run:async function(){try{S.price={...parsePrice(await get(`${EC}/price?bzn=DE-LU&start=${dayStr(0)}&end=${dayStr(1)}`)),src:'Energy-Charts'};this.org='Fraunhofer ISE · Energy-Charts (EPEX Spot)'}
+   catch(e){S.price={...priceFromAwattar(await get(`https://api.awattar.de/v1/marketdata?start=${midnight(0)}&end=${midnight(2)}`)),src:'aWATTar'};this.org='aWATTar (EPEX Spot, Stundenwerte)'}return S.price.at}},
  {id:'signal',name:'Stromampel',org:'Fraunhofer ISE · Energy-Charts',link:'https://www.energy-charts.info',every:300,
   run:async()=>{S.signal=parseSignal(await get(`${EC}/signal?country=de`));return S.signal.at}},
  {id:'flows',name:'Grenzüberschreitende Flüsse',org:'Fraunhofer ISE · Energy-Charts',link:'https://www.energy-charts.info',every:300,
@@ -440,7 +464,7 @@ const SOURCES=[
    S.om=j.slice(0,P.length).map((x,k)=>({n:P[k].n,off:!!P[k].off,time:x.hourly?.time||[],wind:x.hourly?.wind_speed_100m||[],sun:x.hourly?.shortwave_radiation||[]}));
    if(!S.om.length||!S.om[0].time.length)throw new Error('Keine Prognose');return null}},
  {id:'gsi',name:'GrünstromIndex',org:'Corrently / STROMDAO',link:'https://gruenstromindex.de',every:1800,
-  run:async()=>{const L=land();const j=await get(`https://api.corrently.io/v2.0/gsi/prediction?zip=${L.zip}`);if(stale(L.id))return null;
+  run:async()=>{const L=land();const j=await get(`https://api.corrently.io/v2.0/gsi/prediction?zip=${L.zip}`);if(stale(L.id))return null;if(j.degraded)throw new Error('Anbieter liefert derzeit keine Prognose');
    const f=(j.forecast||[]).map(x=>({t:x.timeStamp||(x.epochtime?x.epochtime*1000:null),gsi:+x.gsi,co2:x.co2_g_standard})).filter(x=>x.t&&isFinite(x.gsi));
    if(!f.length)throw new Error('Keine Prognose');S.gsi={f,city:j.location?.city||L.c[0][0]};return null}},
 ];
@@ -468,18 +492,18 @@ function loadSample(){
 /* ---------- Scheduler ---------- */
 async function runSource(s){
  const st=ST[s.id];if(st.busy)return;st.busy=true;st.last=Date.now();
- try{const at=await s.run();st.state='ok';st.err='';if(at)st.dataAt=at;st.okAt=Date.now()}
- catch(e){st.state='err';st.err=e.name==='AbortError'?'Zeitüberschreitung':(e.message||'Fehler');if(/fetch|NetworkError|Load failed/i.test(st.err))st.err='Abruf blockiert (Browser/Netz)'}
+ try{const at=await s.run();st.state='ok';st.err='';st.blocked=false;st.backoff=0;if(at)st.dataAt=at;st.okAt=Date.now()}
+ catch(e){st.state='err';st.err=e.name==='AbortError'?'Zeitüberschreitung':(e.message||'Fehler');if(/fetch|NetworkError|Load failed/i.test(st.err)){st.err='Quelle sperrt Abruf aus Webseiten (Proxy nötig)';st.blocked=true;if(!PROXY)st.backoff=600}}
  finally{st.busy=false}
 }
 let firstRound=true;
 async function tick(force){
  if(inArtifact&&sample&&!force)return;
- const due=SOURCES.filter(s=>force||Date.now()-ST[s.id].last>=s.every*1000);
+ const due=SOURCES.filter(s=>force||Date.now()-ST[s.id].last>=Math.max(s.every,ST[s.id].backoff||0)*1000);
  if(!due.length)return;
  await Promise.allSettled(due.map(runSource));
- if(firstRound){firstRound=false;const core=SOURCES.filter(s=>s.core);if(core.every(s=>ST[s.id].state==='err'))loadSample()}
- else if(sample&&SOURCES.some(s=>s.core&&ST[s.id].state==='ok')){sample=false;$('banner').style.display='none';for(const k of ['freq','mix','price','signal'])if(ST[k].state!=='ok')delete S[k]}
+ if(firstRound){firstRound=false;if(SOURCES.every(s=>ST[s.id].state==='err'))loadSample()}
+ else if(sample&&SOURCES.some(s=>ST[s.id].state==='ok')){sample=false;$('banner').style.display='none';for(const k of ['freq','mix','price','signal'])if(ST[k].state!=='ok')delete S[k]}
  if(due.every(s=>s.id==='freq')){for(const f of [renderNow,renderFreq,renderSources]){try{f()}catch(e){console.error(e)}}}else render();
  subs.forEach(fn=>{try{fn(snapshot())}catch(e){}});
 }
@@ -534,18 +558,18 @@ function setT(id,txt){$(id).textContent=txt}
 function renderNow(){const m=S.mix;
  if(m){const ren=ORDER.filter(k=>KEYS[k].g==='ren');const top=ren.reduce((a,k)=>m.now[k]>m.now[a]?k:a,ren[0]);
   $('headline').textContent=m.renShare!=null?`${nf(m.renShare,0)} % Erneuerbare – ${KEYS[top].l} liefert ${gw(m.now[top])} GW`:'Strommix Deutschland';
-  $('sub').textContent=sample?`Beispielwerte vom 16.12.2026, 18:45 Uhr (aus dem Screenshot von stromnetz-live.de) · keine Live-Verbindung`:`Messung ${hm(m.at)} Uhr (${ago(m.at)}) · Erzeugung ${gw(m.gen)} GW${m.load!=null?' · Last '+gw(m.load)+' GW':''} · Quelle: Fraunhofer ISE · Energy-Charts`;
+  $('sub').textContent=sample?`Beispielwerte vom 16.12.2026, 18:45 Uhr (aus dem Screenshot von stromnetz-live.de) · keine Live-Verbindung`:`Messung ${hm(m.at)} Uhr (${ago(m.at)}) · Erzeugung ${gw(m.gen)} GW${m.load!=null?' · Last '+gw(m.load)+' GW':''} · Quelle: ${esc(m.src||'Fraunhofer ISE · Energy-Charts')}`;
   const items=ORDER.filter(k=>m.now[k]>=50);const bw=$('mixbar').getBoundingClientRect().width||800;
   $('mixbar').innerHTML=items.map(k=>{const p=m.now[k]/m.gen*100,px=p/100*bw;return`<div style="flex:0 0 ${p.toFixed(2)}%;background:${KEYS[k].c}" title="${esc(KEYS[k].l)} ${gw(m.now[k])} GW">${px>=96?`<b>${nf(p,0)} %</b><span>${esc(KEYS[k].l)}</span>`:px>=40?`<b>${nf(p,0)} %</b>`:''}</div>`}).join('');
   $('mixlegend').innerHTML=items.map(k=>`<li><i style="background:${KEYS[k].c}"></i>${esc(KEYS[k].l)} <b>${gw(m.now[k])} GW</b></li>`).join('');
   setT('k-gen',gw(m.gen)+' GW');setT('t-gen',`Messung ${hm(m.at)} · ${ago(m.at)}`);
   setT('k-load',m.load!=null?gw(m.load)+' GW':'—');setT('t-load',m.renShareLoad!=null?`Erneuerbare decken ${nf(m.renShareLoad,0)} % der Last`:'');
   setT('k-ren',m.renShare!=null?nf(m.renShare,0)+' %':'—');setT('t-ren',`${gw(m.ren)} GW aus Wind, Sonne, Biomasse, Wasser`);
-  setT('k-trade',m.trade!=null?(m.trade>0?'+':'')+gw(m.trade)+' GW':'—');setT('t-trade',m.trade==null?'':m.trade<0?'Deutschland exportiert':'Deutschland importiert');
+  setT('k-trade',m.trade!=null?(m.trade>0?'+':'')+gw(m.trade)+' GW':'—');setT('t-trade',m.trade==null?'Kommt von Energy-Charts (nur mit Proxy)':m.trade<0?'Deutschland exportiert':'Deutschland importiert');
  }
- const p=S.price;if(p&&p.now!=null){setT('k-price',nf(p.now/10,1)+' ct');setT('t-price',`${nf(p.now,1)} €/MWh · gilt ab ${hm(p.at)}`)}
- const f=S.freq;if(f){setT('k-freq',nf(f.v,3)+' Hz');setT('t-freq',`${new Date(f.t).toLocaleTimeString('de-DE')} · ${sample?'Beispielwert':esc(f.src||'')}`)}
- const a=S.signal,el=$('ampel');if(a){const L={'-1':['err','Rot · Netzengpass'],0:['err','Rot · wenig Ökostrom'],1:['wait','Gelb · mittel'],2:['ok','Grün · viel Ökostrom']}[a.signal]||['','—'];
+ const p=S.price;if(p&&p.now!=null){setT('k-price',nf(p.now/10,1)+' ct');setT('t-price',`${nf(p.now,1)} €/MWh · gilt ab ${hm(p.at)}${p.src?' · '+p.src:''}`)}
+ const f=S.freq;if(!f&&!sample&&ST.freq.state==='err'){setT('k-freq','—');setT('t-freq','Nur mit eigenem Proxy (Quelle sperrt Webseiten)')}if(f){setT('k-freq',nf(f.v,3)+' Hz');setT('t-freq',`${new Date(f.t).toLocaleTimeString('de-DE')} · ${sample?'Beispielwert':esc(f.src||'')}`)}
+ const a=S.signal,el=$('ampel');if(!a&&m&&m.renShare!=null){el.innerHTML=`<span class="dot ${m.renShare>=60?'ok':m.renShare>=40?'wait':'err'}"></span><span>Ökostrom ${nf(m.renShare,0)} %</span>`}if(a){const L={'-1':['err','Rot · Netzengpass'],0:['err','Rot · wenig Ökostrom'],1:['wait','Gelb · mittel'],2:['ok','Grün · viel Ökostrom']}[a.signal]||['','—'];
   el.innerHTML=`<span class="dot ${L[0]}"></span><span>Stromampel ${esc(L[1])}${a.share!=null?' · '+nf(a.share,0)+' %':''}</span>`}
 }
 function renderCards(){const m=S.mix;const c=$('cards');if(!m){c.innerHTML='<p class="mute">Lade …</p>';return}
@@ -572,7 +596,7 @@ function renderPrice(){const p=S.price,box=$('price-facts');if(!p||!p.t){box.inn
   p.cheap?[`${hm(p.cheap.from)}–${hm(p.cheap.to)}`,`Günstigste 3 Stunden ab jetzt, Ø ${nf(p.cheap.avg/10,1)} ct${p.cheap.from>=midnight(1)?' (morgen)':''}`]:null,
   aw?[`${nf(aw.eur/10,1)} ct`,'Gegenprobe aWATTar (Stundenwert)']:null].filter(Boolean).map(([b,s])=>`<div><b>${esc(b)}</b><span>${esc(s)}</span></div>`).join('');
  drawPrice()}
-function renderFreq(){const f=S.freq;if(!f)return;const dev=(f.v-50)*1000;
+function renderFreq(){const f=S.freq;if(!f){if(ST.freq.state==='err'&&ST.freqh.state==='err'&&!sample){$('f-val').textContent='—';$('f-dev').textContent='Beide Frequenz-Quellen erlauben keinen Abruf aus fremden Webseiten.';$('f-fcr').textContent='Mit eigenem Proxy läuft hier der Sekunden-Ticker (siehe „Eigener Proxy“ unten).'}return}const dev=(f.v-50)*1000;
  $('f-val').textContent=nf(f.v,3)+' Hz';$('f-dev').textContent=`Abweichung ${dev>0?'+':''}${nf(dev,0)} mHz · ${new Date(f.t).toLocaleTimeString('de-DE')}`;
  $('f-ptr').style.left=(Math.min(1,Math.max(0,(f.v-49.8)/0.4))*100)+'%';
  const a=Math.abs(dev),mw=a<=10?0:Math.min(a,200)/200*3000;
@@ -624,7 +648,7 @@ function renderInst(){const box=$('inst');const it=S.inst?.items;
  box.innerHTML=Object.entries(GOAL).map(([k,[goal,l,c,law]])=>{const live=it?.[k];const v=live?live.gw:FALL[k][0];const lab=live?`Stand ${esc(live.label)}`:`${FALL[k][1]} (BNetzA/BMWE)`;
   return`<div class="goal"><div class="gl"><span>${l}</span><span><b>${nf(v,1)} GW</b> von ${goal} GW</span></div><div class="gb"><i style="width:${Math.min(100,v/goal*100).toFixed(1)}%;background:${c}"></i></div><div class="small mute">${lab} · Ziel 2030 nach ${law} · ${nf(v/goal*100,0)} % erreicht</div></div>`}).join('')+
   (it?.bio?`<div class="row"><span>Biomasse &amp; Biogas installiert</span><span>${nf(it.bio.gw,1)} GW</span></div>`:'')+
-  `<p class="small mute">${it?'Live aus Energy-Charts.':'Energy-Charts nicht erreichbar – Jahreswerte 2025 der Bundesnetzagentur.'} Ziel Erneuerbare 2030: 80 % des Bruttostromverbrauchs.</p>`}
+  `<p class="small mute">${it?'Live aus Energy-Charts.':'Jahreswerte Ende 2025 der Bundesnetzagentur (aktuelle Monatswerte mit Proxy über Energy-Charts).'} Ziel Erneuerbare 2030: 80 % des Bruttostromverbrauchs.</p>`}
 function renderSources(){const tb=$('src-table').tBodies[0];
  tb.innerHTML=SOURCES.map(s=>{const st=ST[s.id];const cls=st.state==='ok'?'ok':st.state==='err'?'err':'wait';
   return`<tr><td data-l="Status"><span class="dot ${cls}"></span> ${st.state==='ok'?'ok':st.state==='err'?esc(st.err):'lädt'}</td><td data-l="Quelle"><a href="${s.link}">${esc(s.org)}</a></td><td data-l="Daten">${esc(s.name)}</td><td data-l="Messung">${st.dataAt?hm(st.dataAt)+' · '+ago(st.dataAt):'—'}</td><td data-l="Abruf">${st.okAt?new Date(st.okAt).toLocaleTimeString('de-DE'):'—'}</td><td data-l="Takt">${s.every<60?s.every+' s':s.every<3600?s.every/60+' Min.':Math.round(s.every/3600)+' Std.'}</td></tr>`}).join('');
